@@ -1227,15 +1227,22 @@ def _source_tree_file(ctx, relpath):
             return file
     fail("source tree input %s required by %s was not found" % (relpath, ctx.label))
 
-def _source_tree_file_for_root(ctx, source_root, relpath):
+def _optional_source_tree_file_for_root(ctx, source_root, relpath):
     indexed = _linux_source_input_file_for_path(ctx, relpath)
     if indexed != None:
         return indexed
     path = source_root + "/" + relpath
+    suffix = "/" + relpath
     for file in _linux_source_tree_files(ctx):
-        if _linux_execroot_path(file) == path or file.short_path == path:
+        if _linux_execroot_path(file) == path or file.short_path == path or file.short_path == relpath or file.short_path.endswith(suffix):
             return file
-    return _source_tree_file(ctx, relpath)
+    return None
+
+def _source_tree_file_for_root(ctx, source_root, relpath):
+    found = _optional_source_tree_file_for_root(ctx, source_root, relpath)
+    if found != None:
+        return found
+    fail("source tree input %s required by %s was not found" % (relpath, ctx.label))
 
 def _copy_source_tree_file(ctx, out_relpath, in_relpath):
     src = _source_tree_file(ctx, in_relpath)
@@ -1851,7 +1858,7 @@ def _linux_realmode_outputs(ctx, compiler, linker, cc_toolchain, config, generat
     )
     return struct(bin = bin, relocs = relocs)
 
-def _linux_vdso_compile(ctx, compiler, cc_toolchain, feature_configuration, config, generated_headers, source_root, src, out_relpath):
+def _linux_vdso_compile(ctx, compiler, cc_toolchain, feature_configuration, config, generated_headers, source_root, src, out_relpath, extra_flags = [], extra_include_dirs = []):
     out = ctx.actions.declare_file(ctx.label.name + ".obj/" + out_relpath)
     assembly = _is_assembly_source(src)
     args = ctx.actions.args()
@@ -1869,10 +1876,16 @@ def _linux_vdso_compile(ctx, compiler, cc_toolchain, feature_configuration, conf
         "-DBUILD_VDSO",
         "-Wno-unused-command-line-argument",
     ])
+    args.add_all(extra_flags)
     args.add_all(_linux_source_preinclude_flags_for_root(source_root, assembly))
     if config:
         _add_config_include_flag(args, config)
     args.add("-I" + source_root + "/arch/x86/entry/vdso")
+    for inc in extra_include_dirs:
+        if inc == ".":
+            args.add("-I" + source_root)
+        else:
+            args.add("-I" + source_root + "/" + inc)
     _add_linux_source_include_flags(ctx, args, generated_headers)
     args.add("-c")
     args.add(src)
@@ -1896,9 +1909,9 @@ def _linux_vdso_compile(ctx, compiler, cc_toolchain, feature_configuration, conf
     )
     return out
 
-def _linux_vdso_linker_script(ctx, compiler, cc_toolchain, feature_configuration, config, generated_headers, source_root):
-    src = _source_tree_file(ctx, "arch/x86/entry/vdso/vdso.lds.S")
-    out = ctx.actions.declare_file(ctx.label.name + ".obj/arch/x86/entry/vdso/vdso.lds")
+def _linux_vdso_linker_script(ctx, compiler, cc_toolchain, feature_configuration, config, generated_headers, source_root, lds_relpath = "arch/x86/entry/vdso/vdso.lds.S", out_relpath = "arch/x86/entry/vdso/vdso.lds"):
+    src = _source_tree_file(ctx, lds_relpath)
+    out = ctx.actions.declare_file(ctx.label.name + ".obj/" + out_relpath)
     args = ctx.actions.args()
     args.add_all(_linux_compile_flags(ctx, cc_toolchain, feature_configuration))
     args.add_all(_linux_config_cflags(config), format_each = "@%s")
@@ -1972,14 +1985,37 @@ def _linux_vdso_link(ctx, linker, cc_toolchain, objects, linker_script):
     )
     return out
 
-def _linux_vdso_image_source(ctx, compiler, linker, cc_toolchain, feature_configuration, config, generated_headers, source_root):
-    source_specs = [
-        ("arch/x86/entry/vdso/vdso-note.S", "arch/x86/entry/vdso/vdso-note.o"),
-        ("arch/x86/entry/vdso/vclock_gettime.c", "arch/x86/entry/vdso/vclock_gettime.o"),
-        ("arch/x86/entry/vdso/vgetcpu.c", "arch/x86/entry/vdso/vgetcpu.o"),
-        ("arch/x86/entry/vdso/vgetrandom.c", "arch/x86/entry/vdso/vgetrandom.o"),
-        ("arch/x86/entry/vdso/vgetrandom-chacha.S", "arch/x86/entry/vdso/vgetrandom-chacha.o"),
-    ]
+def _linux_vdso_image_source(ctx, compiler, linker, cc_toolchain, feature_configuration, config, config_values, generated_headers, source_root):
+    if ctx.attr.object == "arch/x86/entry/vdso/vdso64/vdso64-image.o":
+        source_specs = [
+            ("arch/x86/entry/vdso/vdso64/note.S", "arch/x86/entry/vdso/vdso64/note.o"),
+            ("arch/x86/entry/vdso/vdso64/vclock_gettime.c", "arch/x86/entry/vdso/vdso64/vclock_gettime.o"),
+            ("arch/x86/entry/vdso/vdso64/vgetcpu.c", "arch/x86/entry/vdso/vdso64/vgetcpu.o"),
+            ("arch/x86/entry/vdso/vdso64/vgetrandom.c", "arch/x86/entry/vdso/vdso64/vgetrandom.o"),
+            ("arch/x86/entry/vdso/vdso64/vgetrandom-chacha.S", "arch/x86/entry/vdso/vdso64/vgetrandom-chacha.o"),
+        ]
+        if config_values.get("CONFIG_X86_SGX") == "y":
+            source_specs.append(("arch/x86/entry/vdso/vdso64/vsgx.S", "arch/x86/entry/vdso/vdso64/vsgx.o"))
+        if config_values.get("CONFIG_FUTEX_ROBUST_UNLOCK") == "y":
+            source_specs.append(("arch/x86/entry/vdso/vdso64/vfutex.c", "arch/x86/entry/vdso/vdso64/vfutex.o"))
+        extra_flags = ["-DBUILD_VDSO64"]
+        extra_include_dirs = ["arch/x86/entry/vdso/vdso64", "."]
+        lds_relpath = "arch/x86/entry/vdso/vdso64/vdso64.lds.S"
+        lds_out_relpath = "arch/x86/entry/vdso/vdso64/vdso64.lds"
+        image_c_relpath = "arch/x86/entry/vdso/vdso64/vdso64-image.c"
+    else:
+        source_specs = [
+            ("arch/x86/entry/vdso/vdso-note.S", "arch/x86/entry/vdso/vdso-note.o"),
+            ("arch/x86/entry/vdso/vclock_gettime.c", "arch/x86/entry/vdso/vclock_gettime.o"),
+            ("arch/x86/entry/vdso/vgetcpu.c", "arch/x86/entry/vdso/vgetcpu.o"),
+            ("arch/x86/entry/vdso/vgetrandom.c", "arch/x86/entry/vdso/vgetrandom.o"),
+            ("arch/x86/entry/vdso/vgetrandom-chacha.S", "arch/x86/entry/vdso/vgetrandom-chacha.o"),
+        ]
+        extra_flags = []
+        extra_include_dirs = []
+        lds_relpath = "arch/x86/entry/vdso/vdso.lds.S"
+        lds_out_relpath = "arch/x86/entry/vdso/vdso.lds"
+        image_c_relpath = "arch/x86/entry/vdso/vdso-image-64.c"
     objects = []
     for src_relpath, out_relpath in source_specs:
         objects.append(_linux_vdso_compile(
@@ -1992,8 +2028,10 @@ def _linux_vdso_image_source(ctx, compiler, linker, cc_toolchain, feature_config
             source_root,
             _source_tree_file(ctx, src_relpath),
             out_relpath,
+            extra_flags = extra_flags,
+            extra_include_dirs = extra_include_dirs,
         ))
-    linker_script = _linux_vdso_linker_script(ctx, compiler, cc_toolchain, feature_configuration, config, generated_headers, source_root)
+    linker_script = _linux_vdso_linker_script(ctx, compiler, cc_toolchain, feature_configuration, config, generated_headers, source_root, lds_relpath = lds_relpath, out_relpath = lds_out_relpath)
     dbg = _linux_vdso_link(ctx, linker, cc_toolchain, objects, linker_script)
 
     stripped = ctx.actions.declare_file(ctx.label.name + ".obj/arch/x86/entry/vdso/vdso64.so")
@@ -2013,7 +2051,7 @@ def _linux_vdso_image_source(ctx, compiler, linker, cc_toolchain, feature_config
         progress_message = "Stripping Linux x86 vDSO %{label}",
     )
 
-    out = ctx.actions.declare_file(ctx.label.name + ".obj/arch/x86/entry/vdso/vdso-image-64.c")
+    out = ctx.actions.declare_file(ctx.label.name + ".obj/" + image_c_relpath)
     vdso2c_args = ctx.actions.args()
     vdso2c_args.add("-raw", dbg)
     vdso2c_args.add("-stripped", stripped)
@@ -3059,7 +3097,14 @@ def _linux_x86_static_header_family(ctx):
     headers = []
     arch_include_dir = None
     uapi_include_dir = None
-    for header in _X86_ASM_GENERIC_WRAPPERS:
+    asm_generic_wrappers = list(_X86_ASM_GENERIC_WRAPPERS)
+    if ctx.attr.x86_device_h != None and not ctx.files.x86_device_h:
+        asm_generic_wrappers.append("device.h")
+    if ctx.attr.x86_unwind_user_h != None and ctx.files.x86_unwind_user_h:
+        asm_generic_wrappers = [h for h in asm_generic_wrappers if h != "unwind_user.h"]
+    if ctx.attr.asm_generic_kexec_handover_h != None and ctx.files.asm_generic_kexec_handover_h:
+        asm_generic_wrappers.append("kexec_handover.h")
+    for header in asm_generic_wrappers:
         out = ctx.actions.declare_file(base + "/arch/x86/include/generated/asm/" + header)
         ctx.actions.write(
             output = out,
@@ -3463,6 +3508,7 @@ linux_x86_generated_headers = rule(
     implementation = _linux_x86_generated_header_families_impl,
     attrs = {
         "arch": attr.string(default = "x86"),
+        "asm_generic_kexec_handover_h": attr.label(allow_files = True),
         "asm_offsets_c": attr.label(allow_single_file = True, mandatory = True),
         "bounds_c": attr.label(allow_single_file = True, mandatory = True),
         "config": attr.label(providers = [LinuxConfigInfo], mandatory = True),
@@ -3487,6 +3533,8 @@ linux_x86_generated_headers = rule(
         "source_tree": attr.label_list(allow_files = True),
         "syscall_32_tbl": attr.label(allow_single_file = True, mandatory = True),
         "syscall_64_tbl": attr.label(allow_single_file = True, mandatory = True),
+        "x86_device_h": attr.label(allow_files = True),
+        "x86_unwind_user_h": attr.label(allow_files = True),
         "xen_interface_headers": attr.label_list(allow_files = True),
         "_cpufeaturemasks": attr.label(
             cfg = "exec",
@@ -6225,7 +6273,45 @@ def _linux_object_impl(ctx):
         )
         src = generated
         generated_sources.append(generated)
-    if ctx.attr.object == "arch/x86/entry/vdso/vdso-image-64.o":
+    if ctx.attr.object in ["lib/raid6/tables.o", "lib/raid/raid6/tables.o"]:
+        generated = ctx.actions.declare_file(ctx.label.name + ".obj/" + ctx.attr.object[:-2] + ".c")
+        raid6_args = ctx.actions.args()
+        raid6_args.add("-mode", "tables")
+        raid6_args.add("-in", source_file)
+        raid6_args.add("-out", generated)
+        path_mapped_run(
+            ctx.actions,
+            executable = ctx.executable._raid6gen,
+            inputs = [source_file],
+            outputs = [generated],
+            arguments = [raid6_args],
+            mnemonic = "LinuxRaid6Tables",
+            progress_message = "Generating Linux RAID-6 tables %{label}",
+        )
+        src = generated
+        generated_sources.append(generated)
+    elif source_file.basename.endswith(".uc"):
+        stem = ctx.attr.object[:-2]
+        base = source_relpath[:-len(".uc")]
+        unroll_n = stem[len(base):]
+        generated = ctx.actions.declare_file(ctx.label.name + ".obj/" + stem + ".c")
+        raid6_args = ctx.actions.args()
+        raid6_args.add("-mode", "unroll")
+        raid6_args.add("-n", unroll_n)
+        raid6_args.add("-in", source_file)
+        raid6_args.add("-out", generated)
+        path_mapped_run(
+            ctx.actions,
+            executable = ctx.executable._raid6gen,
+            inputs = [source_file],
+            outputs = [generated],
+            arguments = [raid6_args],
+            mnemonic = "LinuxRaid6Unroll",
+            progress_message = "Unrolling Linux RAID-6 source %{label}",
+        )
+        src = generated
+        generated_sources.append(generated)
+    if ctx.attr.object in ["arch/x86/entry/vdso/vdso-image-64.o", "arch/x86/entry/vdso/vdso64/vdso64-image.o"]:
         generated = _linux_vdso_image_source(
             ctx,
             compiler,
@@ -6233,6 +6319,7 @@ def _linux_object_impl(ctx):
             cc_toolchain,
             feature_configuration,
             config,
+            config_values,
             generated_headers,
             source_root,
         )
@@ -6712,6 +6799,11 @@ linux_object = rule(
         "_crctables": attr.label(
             cfg = "exec",
             default = Label("//internal/cmd/crctables"),
+            executable = True,
+        ),
+        "_raid6gen": attr.label(
+            cfg = "exec",
+            default = Label("//internal/cmd/raid6gen"),
             executable = True,
         ),
         "_emptyrootdtb": attr.label(
@@ -8621,6 +8713,8 @@ def _linux_x86_compressed_compile(ctx, compiler, cc_toolchain, feature_configura
         "-m64",
         "-O2",
         "-std=gnu11",
+        "-fms-extensions",
+        "-Wno-microsoft-anon-tag",
         "-fno-strict-aliasing",
         "-fPIE",
         "-Wundef",
@@ -8713,6 +8807,8 @@ def _linux_x86_efi_stub_compile(ctx, compiler, cc_toolchain, feature_configurati
         "-m64",
         "-D__KERNEL__",
         "-std=gnu11",
+        "-fms-extensions",
+        "-Wno-microsoft-anon-tag",
         "-fPIC",
         "-fno-strict-aliasing",
         "-mno-red-zone",
@@ -8888,13 +8984,15 @@ def _linux_x86_compressed_vmlinux(ctx, compiler, linker, archiver, cc_toolchain,
             ("lib/cmdline.c", "drivers/firmware/efi/libstub/lib-cmdline.stub.o"),
             ("lib/ctype.c", "drivers/firmware/efi/libstub/lib-ctype.stub.o"),
             ("drivers/firmware/efi/libstub/alignedmem.c", "drivers/firmware/efi/libstub/alignedmem.stub.o"),
-            ("drivers/firmware/efi/libstub/relocate.c", "drivers/firmware/efi/libstub/relocate.stub.o"),
             ("drivers/firmware/efi/libstub/printk.c", "drivers/firmware/efi/libstub/printk.stub.o"),
             ("drivers/firmware/efi/libstub/vsprintf.c", "drivers/firmware/efi/libstub/vsprintf.stub.o"),
             ("drivers/firmware/efi/libstub/x86-stub.c", "drivers/firmware/efi/libstub/x86-stub.stub.o"),
             ("drivers/firmware/efi/libstub/smbios.c", "drivers/firmware/efi/libstub/smbios.stub.o"),
             ("drivers/firmware/efi/libstub/x86-5lvl.c", "drivers/firmware/efi/libstub/x86-5lvl.stub.o"),
         ]
+        # Linux 6.x had drivers/firmware/efi/libstub/relocate.c; Linux 7.x removed it.
+        if _optional_source_tree_file_for_root(ctx, source_root, "drivers/firmware/efi/libstub/relocate.c") != None:
+            efi_stub_specs.append(("drivers/firmware/efi/libstub/relocate.c", "drivers/firmware/efi/libstub/relocate.stub.o"))
         if _linux_x86_config_enabled(config, "CONFIG_UNACCEPTED_MEMORY"):
             efi_stub_specs.extend([
                 ("drivers/firmware/efi/libstub/unaccepted_memory.c", "drivers/firmware/efi/libstub/unaccepted_memory.stub.o"),
