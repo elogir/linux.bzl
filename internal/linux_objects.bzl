@@ -1,5 +1,6 @@
 """Native rules for compact, content-addressed Linux build units."""
 
+load("@bazel_skylib//rules:common_settings.bzl", "BuildSettingInfo")
 load("@rules_cc//cc:action_names.bzl", "CPP_LINK_EXECUTABLE_ACTION_NAME", "CPP_LINK_STATIC_LIBRARY_ACTION_NAME", "C_COMPILE_ACTION_NAME")
 load("@rules_cc//cc:find_cc_toolchain.bzl", "find_cpp_toolchain", "use_cc_toolchain")
 load("@rules_cc//cc/common:cc_common.bzl", "cc_common")
@@ -382,7 +383,9 @@ def _linux_compile_flags(ctx, cc_toolchain, feature_configuration):
             skip_next = index + 1 < len(flags)
             continue
         if (
-            flag.startswith("--sysroot=")
+            flag.startswith("--sysroot=") or
+            flag.startswith("-march=") or
+            flag.startswith("-mtune=")
         ):
             continue
         if flag.startswith("-I") and _linux_drop_toolchain_include(flag[len("-I"):]):
@@ -588,7 +591,31 @@ def _rewrite_source_root_flags(flags, source_root):
                 break
         if not replaced:
             out.append(flag)
-    return out
+    resolved = []
+    skip_next = False
+    for index in range(len(out)):
+        if skip_next:
+            skip_next = False
+            continue
+        flag = out[index]
+        if flag in ["-I", "-iquote", "-isystem"] and index + 1 < len(out):
+            target = out[index + 1]
+            if (
+                target and
+                not target.startswith("/") and
+                not target.startswith("-") and
+                target != source_root and
+                not target.startswith(source_root + "/") and
+                not target.startswith("external/") and
+                not target.startswith("bazel-out/")
+            ):
+                resolved.extend([flag, source_root + "/" + target])
+            else:
+                resolved.extend([flag, target])
+            skip_next = True
+            continue
+        resolved.append(flag)
+    return resolved
 
 def _linux_generated_include_groups(include_dirs, srcarch):
     arch_generated = []
@@ -5354,6 +5381,9 @@ def _materialize_linux_config(ctx, config_dir, flags, arch, version):
         cflags_args.add("-config", info.config)
         cflags_args.add("-arch", arch)
         cflags_args.add("-version", version)
+        x86_64_march = ctx.attr._x86_64_march[BuildSettingInfo].value
+        if x86_64_march:
+            cflags_args.add("-x86_64_march", x86_64_march)
         cflags_args.add("-out", info.cflags)
         cflags_args.add("-asm_out", info.aflags)
         path_mapped_run(
@@ -5398,6 +5428,9 @@ linux_config = rule(
             cfg = "exec",
             default = Label("//internal/cmd/kernelflags:kernelflags"),
             executable = True,
+        ),
+        "_x86_64_march": attr.label(
+            default = Label("//settings:x86_64_march"),
         ),
     },
     doc = "Materializes Linux config files used by native compile and link actions.",
@@ -5606,13 +5639,17 @@ def _linux_compile_environment_index_impl(ctx):
 
     for bucket in sorted(config_payload_contents_by_bucket.keys()):
         manifest = ctx.actions.declare_file(ctx.label.name + ".config_payloads_%s_manifest.json" % bucket)
+        manifest_data = {
+            "arch": ctx.attr.arch,
+            "payloads": config_payload_contents_by_bucket[bucket],
+            "version": ctx.attr.version,
+        }
+        x86_64_march = ctx.attr._x86_64_march[BuildSettingInfo].value
+        if x86_64_march:
+            manifest_data["x86_64_march"] = x86_64_march
         ctx.actions.write(
             manifest,
-            json.encode({
-                "arch": ctx.attr.arch,
-                "payloads": config_payload_contents_by_bucket[bucket],
-                "version": ctx.attr.version,
-            }) + "\n",
+            json.encode(manifest_data) + "\n",
         )
         payload_args = ctx.actions.args()
         payload_args.add("-batch_manifest", manifest)
@@ -5714,6 +5751,9 @@ linux_compile_environment_index = rule(
             cfg = "exec",
             default = Label("//internal/cmd/kernelflags:kernelflags"),
             executable = True,
+        ),
+        "_x86_64_march": attr.label(
+            default = Label("//settings:x86_64_march"),
         ),
     },
     doc = "Materializes and indexes content-addressed Linux compile environments without per-environment targets.",
@@ -5839,6 +5879,9 @@ def _resolve_linux_config(ctx, rust_toolchain_probe):
     cflags_args.add("-config", config)
     cflags_args.add("-arch", env.get("ARCH", "x86"))
     cflags_args.add("-version", ctx.attr.version)
+    x86_64_march = ctx.attr._x86_64_march[BuildSettingInfo].value
+    if x86_64_march:
+        cflags_args.add("-x86_64_march", x86_64_march)
     cflags_args.add("-out", cflags)
     cflags_args.add("-asm_out", aflags)
     path_mapped_run(
@@ -5936,6 +5979,9 @@ _LINUX_RESOLVED_CONFIG_ATTRS = {
         cfg = "exec",
         default = Label("//internal/cmd/kernelflags:kernelflags"),
         executable = True,
+    ),
+    "_x86_64_march": attr.label(
+        default = Label("//settings:x86_64_march"),
     ),
 }
 
@@ -8500,6 +8546,43 @@ def _linux_x86_decompressor_inputs(ctx, config):
             "lib/lz4/lz4_decompress.c",
             "lib/lz4/lz4defs.h",
         ])
+    elif _linux_x86_config_enabled(config, "CONFIG_KERNEL_ZSTD"):
+        paths.extend([
+            "include/linux/decompress/unzstd.h",
+            "include/linux/xxhash.h",
+            "include/linux/zstd.h",
+            "include/linux/zstd_errors.h",
+            "include/linux/zstd_lib.h",
+            "lib/decompress_unzstd.c",
+            "lib/xxhash.c",
+            "lib/zstd/decompress_sources.h",
+            "lib/zstd/zstd_decompress_module.c",
+            "lib/zstd/common/allocations.h",
+            "lib/zstd/common/bits.h",
+            "lib/zstd/common/bitstream.h",
+            "lib/zstd/common/compiler.h",
+            "lib/zstd/common/cpu.h",
+            "lib/zstd/common/debug.c",
+            "lib/zstd/common/debug.h",
+            "lib/zstd/common/entropy_common.c",
+            "lib/zstd/common/error_private.c",
+            "lib/zstd/common/error_private.h",
+            "lib/zstd/common/fse.h",
+            "lib/zstd/common/fse_decompress.c",
+            "lib/zstd/common/huf.h",
+            "lib/zstd/common/mem.h",
+            "lib/zstd/common/portability_macros.h",
+            "lib/zstd/common/zstd_common.c",
+            "lib/zstd/common/zstd_deps.h",
+            "lib/zstd/common/zstd_internal.h",
+            "lib/zstd/decompress/huf_decompress.c",
+            "lib/zstd/decompress/zstd_ddict.c",
+            "lib/zstd/decompress/zstd_ddict.h",
+            "lib/zstd/decompress/zstd_decompress.c",
+            "lib/zstd/decompress/zstd_decompress_block.c",
+            "lib/zstd/decompress/zstd_decompress_block.h",
+            "lib/zstd/decompress/zstd_decompress_internal.h",
+        ])
     return [_source_tree_file(ctx, path) for path in paths]
 
 def _linux_x86_generated_header(generated_headers, suffix):
@@ -8648,12 +8731,37 @@ def _linux_arm_zstd(ctx, input, out_relpath):
     )
     return out
 
+def _linux_x86_zstd(ctx, input, out_relpath):
+    out = ctx.actions.declare_file(ctx.label.name + ".obj/" + out_relpath)
+    args = ctx.actions.args()
+    args.add_all([
+        "-stdin",
+        input,
+        out,
+        ctx.executable._zstd,
+        "-22",
+        "--ultra",
+    ])
+    path_mapped_run(
+        ctx.actions,
+        executable = ctx.executable._runandwrite,
+        inputs = [input],
+        tools = [ctx.attr._zstd[DefaultInfo].files_to_run],
+        outputs = [out],
+        arguments = [args],
+        mnemonic = "LinuxX86ZSTD",
+        progress_message = "Compressing Linux x86 kernel payload with ZSTD %{label}",
+    )
+    return out
+
 def _linux_x86_compress(ctx, config, input):
     if _linux_x86_config_enabled(config, "CONFIG_KERNEL_GZIP"):
         return _linux_x86_gzip(ctx, input, "arch/x86/boot/compressed/vmlinux.bin.gz.raw")
     if _linux_x86_config_enabled(config, "CONFIG_KERNEL_LZ4"):
         return _linux_x86_lz4(ctx, input, "arch/x86/boot/compressed/vmlinux.bin.lz4.raw")
-    fail("x86 kernel compression must select CONFIG_KERNEL_GZIP=y or CONFIG_KERNEL_LZ4=y")
+    if _linux_x86_config_enabled(config, "CONFIG_KERNEL_ZSTD"):
+        return _linux_x86_zstd(ctx, input, "arch/x86/boot/compressed/vmlinux.bin.zst.raw")
+    fail("x86 kernel compression must select CONFIG_KERNEL_GZIP=y, CONFIG_KERNEL_LZ4=y, or CONFIG_KERNEL_ZSTD=y")
 
 def _linux_x86_piggy(ctx, compressed):
     out = ctx.actions.declare_file(ctx.label.name + ".obj/arch/x86/boot/compressed/piggy.S")

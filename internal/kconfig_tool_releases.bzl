@@ -5,11 +5,9 @@ Each archive must extract the requested host executables at its root.
 
 visibility("//...")
 
-KCONFIG_TOOL_VERSION = "v0.0.25"
+KCONFIG_TOOL_VERSION = "v0.0.25-local.4"
 
-_RELEASE_BASE_URL = "https://github.com/hermeticbuild/linux.bzl/releases/download/kconfig-{version}".format(
-    version = KCONFIG_TOOL_VERSION,
-)
+_RELEASE_BASE_URL = "https://github.com/hermeticbuild/linux.bzl/releases/download/kconfig-v0.0.25"
 
 KCONFIG_TOOL_RELEASES = {
     "darwin_amd64": struct(
@@ -21,8 +19,8 @@ KCONFIG_TOOL_RELEASES = {
         urls = ["{}/kconfig-darwin-arm64.tar.zst".format(_RELEASE_BASE_URL)],
     ),
     "linux_amd64": struct(
-        integrity = "sha256-rNDGHeN5JvJYS/m1D6Gny7smOVtl7liAGmw1VgGEAC8=",
-        urls = ["{}/kconfig-linux-amd64.tar.zst".format(_RELEASE_BASE_URL)],
+        integrity = "sha256-FwFEx2+6LCFEls7pf+HdnOcU/7zJQiLkt9AA+2AMNfU=",
+        urls = ["file:///home/raphael/Git-Repos/linux.bzl/dist/kconfig-linux-amd64.tar.zst"],
     ),
     "linux_arm64": struct(
         integrity = "sha256-yGLkjLqRbSTul3+VP+J6Ll1KaS8kGDNG63YLhDmy0Jk=",

@@ -148,12 +148,51 @@ def _compile_external_rust(ctx, sdk, crate_root, crate_name):
         "Processing Rust-for-Linux module with objtool %{label}",
     )
 
-def _external_c_arguments(ctx, sdk, source, module_name, output = None, preprocess = False, depfile = None):
+def _external_include_anchors(ctx):
+    if not ctx.attr.includes:
+        return [], []
+    pkg_parts = []
+    if ctx.label.workspace_root:
+        pkg_parts.append(ctx.label.workspace_root)
+    if ctx.label.package:
+        pkg_parts.append(ctx.label.package)
+    pkg_prefix = "/".join(pkg_parts)
+
+    all_files = ctx.files.srcs + ctx.files.hdrs
+    anchors = []
+    plain = []
+    seen = {}
+    for inc in ctx.attr.includes:
+        clean = inc.strip("/")
+        rel = "/".join([p for p in [pkg_prefix, clean] if p])
+        # Match both source-tree files and generated bin-dir files under this include root.
+        src_anchor = None
+        gen_anchor = None
+        for f in all_files:
+            if f.is_source:
+                if src_anchor == None and (f.dirname == rel or f.dirname.startswith(rel + "/")):
+                    src_anchor = directory_anchor(f, rel)
+            else:
+                gen_rel = f.root.path + "/" + rel if rel else f.root.path
+                if gen_anchor == None and (f.dirname == gen_rel or f.dirname.startswith(gen_rel + "/")):
+                    gen_anchor = directory_anchor(f, gen_rel)
+            if src_anchor != None and gen_anchor != None:
+                break
+        if src_anchor != None:
+            anchors.append(src_anchor)
+        elif rel and rel not in seen:
+            plain.append(rel)
+            seen[rel] = True
+        if gen_anchor != None:
+            anchors.append(gen_anchor)
+    return anchors, plain
+
+def _external_c_arguments(ctx, sdk, source, object_rel, module_name, include_anchors, plain_includes, output = None, preprocess = False, depfile = None):
     args = ctx.actions.args()
     linux_module_actions.add_target_c_flags(args, sdk.target_c_flags)
     args.add_all(linux_module_cc_helpers.module_flags("m"))
     args.add_all(linux_module_cc_helpers.object_name_flags(
-        module_name + ".o",
+        object_rel,
         module_name + ".o",
     ))
     args.add_all(linux_module_actions.module_metadata_sanitizer_flags(
@@ -162,6 +201,10 @@ def _external_c_arguments(ctx, sdk, source, module_name, output = None, preproce
         sdk.version,
     ))
     add_directory_arg(args, directory_anchor(source), format = "-I%s")
+    for anchor in include_anchors:
+        add_directory_arg(args, anchor, format = "-I%s")
+    for inc in plain_includes:
+        args.add("-I" + inc)
     args.add_all(ctx.attr.copts)
     if preprocess:
         args.add_all(["-E", "-D__GENKSYMS__"])
@@ -177,37 +220,45 @@ def _external_c_arguments(ctx, sdk, source, module_name, output = None, preproce
         args.add(output)
     return args
 
-def _compile_external_c(ctx, sdk, source, module_name):
-    raw = ctx.actions.declare_file(ctx.label.name + ".external/" + module_name + ".o.raw")
-    depfile = ctx.actions.declare_file(ctx.label.name + ".external/" + module_name + ".o.d")
+def _compile_external_c(ctx, sdk, source, object_rel, module_name, include_anchors, plain_includes, run_objtool = True):
+    stem = object_rel[:-len(".o")]
+    raw = ctx.actions.declare_file(ctx.label.name + ".external/" + stem + ".o.raw")
+    depfile = ctx.actions.declare_file(ctx.label.name + ".external/" + stem + ".o.d")
+    compile_inputs = ctx.files.srcs + ctx.files.hdrs
     path_mapped_run(
         ctx.actions,
         executable = sdk.target.compiler,
-        inputs = _sdk_target_inputs(sdk, ctx.files.srcs),
+        inputs = _sdk_target_inputs(sdk, compile_inputs),
         outputs = [raw, depfile],
         arguments = [_external_c_arguments(
             ctx,
             sdk,
             source,
+            object_rel,
             module_name,
+            include_anchors,
+            plain_includes,
             output = raw,
             depfile = depfile,
         )],
         mnemonic = "LinuxCModuleCompile",
-        progress_message = "Compiling out-of-tree C Linux module %{label}",
+        progress_message = "Compiling out-of-tree C Linux module %{label} (" + source.basename + ")",
     )
 
-    out = ctx.actions.declare_file(ctx.label.name + ".external/" + module_name + ".o")
-    out = linux_module_actions.process_objtool(
-        ctx,
-        sdk.config,
-        sdk.objtool,
-        raw,
-        out,
-        "module",
-        "LinuxCModuleObjtool",
-        "Processing out-of-tree C Linux module with objtool %{label}",
-    )
+    if run_objtool:
+        out = ctx.actions.declare_file(ctx.label.name + ".external/" + stem + ".o")
+        out = linux_module_actions.process_objtool(
+            ctx,
+            sdk.config,
+            sdk.objtool,
+            raw,
+            out,
+            "module",
+            "LinuxCModuleObjtool",
+            "Processing out-of-tree C Linux module with objtool %{label} (" + source.basename + ")",
+        )
+    else:
+        out = raw
     symversion_record = None
     symversion_cmd = None
     if sdk.config.config_flags.get("CONFIG_MODVERSIONS") == "y":
@@ -216,7 +267,7 @@ def _compile_external_c(ctx, sdk, source, module_name):
         if not sdk.genksyms:
             fail("%s requires a configured genksyms tool for CONFIG_MODVERSIONS=y" % ctx.label)
         cmd = ctx.actions.declare_file(
-            ctx.label.name + ".external/symversions/" + module_name + ".o.cmd",
+            ctx.label.name + ".external/symversions/" + stem + ".o.cmd",
         )
         runner_args = ctx.actions.args()
         runner_args.add("-mode", "c")
@@ -230,7 +281,7 @@ def _compile_external_c(ctx, sdk, source, module_name):
         extra_inputs = []
         if not linux_module_actions.version_at_least(sdk.version, 6, 18):
             reference = ctx.actions.declare_file(
-                ctx.label.name + ".external/symversions/" + module_name + ".symref",
+                ctx.label.name + ".external/symversions/" + stem + ".symref",
             )
             ctx.actions.write(reference, "")
             runner_args.add("-reference", reference)
@@ -239,7 +290,7 @@ def _compile_external_c(ctx, sdk, source, module_name):
         path_mapped_run(
             ctx.actions,
             executable = ctx.executable._genksymsrun,
-            inputs = _sdk_target_inputs(sdk, ctx.files.srcs + [raw] + extra_inputs),
+            inputs = _sdk_target_inputs(sdk, compile_inputs + [raw] + extra_inputs),
             tools = [llvm_nm, sdk.genksyms],
             outputs = [cmd],
             arguments = [
@@ -248,7 +299,10 @@ def _compile_external_c(ctx, sdk, source, module_name):
                     ctx,
                     sdk,
                     source,
+                    object_rel,
                     module_name,
+                    include_anchors,
+                    plain_includes,
                     preprocess = True,
                 ),
             ],
@@ -257,16 +311,16 @@ def _compile_external_c(ctx, sdk, source, module_name):
         )
         symversion_record = struct(
             cmd = cmd,
-            object = module_name + ".o",
+            object = object_rel,
         )
         symversion_cmd = cmd
     source_cmd = ctx.actions.declare_file(
-        ctx.label.name + ".external/source_versions/." + module_name + ".o.cmd",
+        ctx.label.name + ".external/source_versions/" + linux_module_actions.symversion_cmd_path(object_rel),
     )
-    source_path = module_name + ".c"
+    source_path = stem + ".c"
     source_args = ctx.actions.args()
     source_args.add("-depfile", depfile)
-    source_args.add("-object", module_name + ".o")
+    source_args.add("-object", object_rel)
     source_args.add("-out", source_cmd)
     source_args.add("-primary", source_path)
     source_inputs = [depfile, source]
@@ -289,11 +343,37 @@ def _compile_external_c(ctx, sdk, source, module_name):
         object = out,
         source_version_record = struct(
             cmd = source_cmd,
-            object = module_name + ".o",
+            object = object_rel,
             path_files = [struct(file = source, path = source_path)],
         ),
         symversion_record = symversion_record,
     )
+
+def _link_preliminary_objects(ctx, sdk, objects, module_name):
+    out = ctx.actions.declare_file(ctx.label.name + ".external/" + module_name + ".prelim.o")
+    args = ctx.actions.args()
+    args.add_all(sdk.target_link_flags)
+    args.add_all([
+        "-fuse-ld=lld",
+        "-nostdlib",
+        "-r",
+        "-o",
+    ])
+    args.add(out)
+    args.add_all(objects)
+    path_mapped_run(
+        ctx.actions,
+        executable = sdk.target.linker,
+        inputs = depset(
+            objects,
+            transitive = [sdk.target.cc_toolchain.all_files],
+        ),
+        outputs = [out],
+        arguments = [args],
+        mnemonic = "LinuxCModulePrelimLink",
+        progress_message = "Linking external Linux module objects %{label}",
+    )
+    return out
 
 def _add_rust_sdk_flags(args, sdk, flags):
     rust = sdk.rust
@@ -337,28 +417,33 @@ def _check_external_modinfo(ctx, preliminary, crate_name, allow_version = False)
     )
     return checked
 
-def _external_modpost(ctx, sdk, preliminary, crate_name, modinfo_check, source_version_record = None, symversion_record = None):
+def _external_modpost(ctx, sdk, preliminary, crate_name, modinfo_check, source_version_records = [], symversion_records = []):
     stage = ctx.label.name + ".external/modpost"
     staged_object = ctx.actions.declare_file(stage + "/" + crate_name + ".o")
     ctx.actions.symlink(output = staged_object, target_file = preliminary)
+    manifest_entries = [rec.object for rec in source_version_records] if source_version_records else [crate_name + ".o"]
     manifest = ctx.actions.declare_file(stage + "/" + crate_name + ".mod")
-    ctx.actions.write(manifest, crate_name + ".o\n")
+    ctx.actions.write(manifest, "\n".join(manifest_entries) + "\n")
     source_version_inputs = []
-    if source_version_record != None:
-        staged_source_cmd = ctx.actions.declare_file(
-            stage + "/" + linux_module_actions.symversion_cmd_path(source_version_record.object),
-        )
-        ctx.actions.symlink(output = staged_source_cmd, target_file = source_version_record.cmd)
-        source_version_inputs.append(staged_source_cmd)
+    staged_paths = {}
+    for source_version_record in source_version_records:
+        cmd_rel = linux_module_actions.symversion_cmd_path(source_version_record.object)
+        if cmd_rel not in staged_paths:
+            staged_source_cmd = ctx.actions.declare_file(stage + "/" + cmd_rel)
+            ctx.actions.symlink(output = staged_source_cmd, target_file = source_version_record.cmd)
+            source_version_inputs.append(staged_source_cmd)
+            staged_paths[cmd_rel] = True
         for path_file in source_version_record.path_files:
-            staged_source = ctx.actions.declare_file(stage + "/" + path_file.path)
-            ctx.actions.symlink(output = staged_source, target_file = path_file.file)
-            source_version_inputs.append(staged_source)
+            if path_file.path not in staged_paths:
+                staged_source = ctx.actions.declare_file(stage + "/" + path_file.path)
+                ctx.actions.symlink(output = staged_source, target_file = path_file.file)
+                source_version_inputs.append(staged_source)
+                staged_paths[path_file.path] = True
     symversion_inputs = []
     if sdk.config.config_flags.get("CONFIG_MODVERSIONS") == "y":
-        if symversion_record == None:
+        if not symversion_records:
             fail("%s requires C symbol-version records for CONFIG_MODVERSIONS=y" % ctx.label)
-        if source_version_record == None:
+        if not source_version_records:
             fail("%s requires combined source and symbol-version records for CONFIG_MODVERSIONS=y" % ctx.label)
     modules_order = ctx.actions.declare_file(stage + "/modules.order")
     ctx.actions.write(modules_order, crate_name + ".o\n")
@@ -499,12 +584,60 @@ def _linux_cc_module_impl(ctx):
     sdk = ctx.attr.kernel[LinuxModuleSdkInfo]
     if sdk.config.config_flags.get("CONFIG_MODULES") != "y":
         fail("%s requires a kernel with CONFIG_MODULES=y" % ctx.label)
-    if len(ctx.files.srcs) != 1:
-        fail("%s requires exactly one C source" % ctx.label)
-    source = ctx.files.srcs[0]
+    if not ctx.files.srcs:
+        fail("%s requires at least one C source" % ctx.label)
     module_name = _crate_name(ctx)
-    compiled = _compile_external_c(ctx, sdk, source, module_name)
-    preliminary = compiled.object
+    include_anchors, plain_includes = _external_include_anchors(ctx)
+
+    is_composite = len(ctx.files.srcs) > 1 or bool(ctx.files.extra_objects)
+    lto_enabled = sdk.config.config_flags.get("CONFIG_LTO_CLANG") == "y"
+    ibt_enabled = sdk.config.config_flags.get("CONFIG_X86_KERNEL_IBT") == "y"
+    delay_objtool = lto_enabled or (is_composite and ibt_enabled)
+
+    compiled = []
+    if not is_composite and not lto_enabled:
+        compiled.append(_compile_external_c(
+            ctx,
+            sdk,
+            ctx.files.srcs[0],
+            module_name + ".o",
+            module_name,
+            include_anchors,
+            plain_includes,
+            run_objtool = True,
+        ))
+        preliminary = compiled[0].object
+    else:
+        for index, source in enumerate(ctx.files.srcs):
+            stem = source.basename[:-2] if source.basename.endswith(".c") else source.basename
+            object_rel = "objs/%d_%s.o" % (index, stem.replace("-", "_")) if is_composite else (module_name + ".o")
+            compiled.append(_compile_external_c(
+                ctx,
+                sdk,
+                source,
+                object_rel,
+                module_name,
+                include_anchors,
+                plain_includes,
+                run_objtool = not delay_objtool,
+            ))
+        all_objects = [c.object for c in compiled] + ctx.files.extra_objects
+        linked_prelim = _link_preliminary_objects(ctx, sdk, all_objects, module_name)
+        if delay_objtool:
+            prelim_obj = ctx.actions.declare_file(ctx.label.name + ".external/" + module_name + ".prelim.objtool.o")
+            preliminary = linux_module_actions.process_objtool(
+                ctx,
+                sdk.config,
+                sdk.objtool,
+                linked_prelim,
+                prelim_obj,
+                "module",
+                "LinuxCModuleObjtool",
+                "Processing out-of-tree C Linux module with objtool %{label}",
+            )
+        else:
+            preliminary = linked_prelim
+
     modinfo_check = _check_external_modinfo(ctx, preliminary, module_name, allow_version = True)
     mod_source, module_symvers = _external_modpost(
         ctx,
@@ -512,8 +645,8 @@ def _linux_cc_module_impl(ctx):
         preliminary,
         module_name,
         modinfo_check,
-        source_version_record = compiled.source_version_record,
-        symversion_record = compiled.symversion_record,
+        source_version_records = [c.source_version_record for c in compiled],
+        symversion_records = [c.symversion_record for c in compiled if c.symversion_record != None],
     )
     mod_object = _compile_external_mod_source(ctx, sdk, mod_source, module_name)
     linked = _link_module(
@@ -886,6 +1019,13 @@ _linux_cc_module = rule(
         "deps": attr.label_list(
             providers = [LinuxModuleInfo],
         ),
+        "extra_objects": attr.label_list(
+            allow_files = [".o"],
+        ),
+        "hdrs": attr.label_list(
+            allow_files = True,
+        ),
+        "includes": attr.string_list(),
         "kernel": attr.label(
             mandatory = True,
             providers = [LinuxModuleSdkInfo],
@@ -950,6 +1090,9 @@ def linux_cc_module(
         srcs,
         copts = [],
         deps = [],
+        extra_objects = [],
+        hdrs = [],
+        includes = [],
         **kwargs):
     """Builds one out-of-tree C Linux module on the supported Linux executor."""
     _linux_cc_module(
@@ -960,6 +1103,9 @@ def linux_cc_module(
             Label("@platforms//cpu:x86_64"),
             Label("@platforms//os:linux"),
         ],
+        extra_objects = extra_objects,
+        hdrs = hdrs,
+        includes = includes,
         kernel = kernel,
         srcs = srcs,
         **kwargs

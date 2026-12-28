@@ -16,15 +16,17 @@ import (
 )
 
 type configPayloadManifest struct {
-	Arch     string            `json:"arch"`
-	Payloads map[string]string `json:"payloads"`
-	Version  string            `json:"version"`
+	Arch        string            `json:"arch"`
+	Payloads    map[string]string `json:"payloads"`
+	Version     string            `json:"version"`
+	X86_64March string            `json:"x86_64_march,omitempty"`
 }
 
 func main() {
 	configPath := flag.String("config", "", "Resolved Linux .config file")
 	arch := flag.String("arch", "x86", "Linux ARCH value")
 	version := flag.String("version", "", "Linux kernel version")
+	x86_64March := flag.String("x86_64_march", "", "Optional x86_64 -march= override (e.g. alderlake, x86-64-v3, native)")
 	outPath := flag.String("out", "", "Output Clang response file")
 	asmOutPath := flag.String("asm_out", "", "Output assembler response file")
 	batchManifestPath := flag.String("batch_manifest", "", "JSON manifest of content-addressed config payloads")
@@ -61,7 +63,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	if err := os.WriteFile(*outPath, []byte(responseFile(linuxCFlags(config, *arch, *version))), 0o644); err != nil {
+	if err := os.WriteFile(*outPath, []byte(responseFile(linuxCFlagsWithMarch(config, *arch, *version, *x86_64March))), 0o644); err != nil {
 		fmt.Fprintf(os.Stderr, "write flags: %v\n", err)
 		os.Exit(1)
 	}
@@ -119,7 +121,7 @@ func materializeConfigPayloads(manifestPath, outDir string) error {
 		if err != nil {
 			return fmt.Errorf("parse payload %s: %w", id, err)
 		}
-		if err := materializeConfigPayload(outDir, id, config, manifest.Arch, manifest.Version); err != nil {
+		if err := materializeConfigPayload(outDir, id, config, manifest.Arch, manifest.Version, manifest.X86_64March); err != nil {
 			return fmt.Errorf("materialize payload %s: %w", id, err)
 		}
 	}
@@ -178,7 +180,7 @@ func isContentID(value string) bool {
 	return true
 }
 
-func materializeConfigPayload(outDir, id string, config map[string]string, arch, version string) error {
+func materializeConfigPayload(outDir, id string, config map[string]string, arch, version, x86_64March string) error {
 	root := filepath.Join(outDir, id)
 	autoConf := filepath.Join(root, "include", "config", "auto.conf")
 	files := map[string]string{
@@ -189,8 +191,8 @@ func materializeConfigPayload(outDir, id string, config map[string]string, arch,
 		filepath.Join(root, "include", "generated", "autoconf.h"):              autoconfText(config),
 		filepath.Join(root, "include", "generated", "integer-wrap.h"):          "",
 		filepath.Join(root, "include", "generated", "rustc_cfg"):               rustcConfigText(config),
-		filepath.Join(root, "include", "generated", "bazel_kbuild_aflags.rsp"): configFlagsResponse(config, arch, version, true),
-		filepath.Join(root, "include", "generated", "bazel_kbuild_cflags.rsp"): configFlagsResponse(config, arch, version, false),
+		filepath.Join(root, "include", "generated", "bazel_kbuild_aflags.rsp"): configFlagsResponse(config, arch, version, true, x86_64March),
+		filepath.Join(root, "include", "generated", "bazel_kbuild_cflags.rsp"): configFlagsResponse(config, arch, version, false, x86_64March),
 	}
 	paths := make([]string, 0, len(files))
 	for path := range files {
@@ -265,14 +267,14 @@ func sortedConfigKeys(config map[string]string) []string {
 	return keys
 }
 
-func configFlagsResponse(config map[string]string, arch, version string, assembly bool) string {
+func configFlagsResponse(config map[string]string, arch, version string, assembly bool, x86_64March string) string {
 	if arch == "" {
 		return ""
 	}
 	if assembly {
 		return responseFile(linuxAFlags(config, arch, version))
 	}
-	return responseFile(linuxCFlags(config, arch, version))
+	return responseFile(linuxCFlagsWithMarch(config, arch, version, x86_64March))
 }
 
 func unquote(value string) string {
@@ -283,6 +285,10 @@ func unquote(value string) string {
 }
 
 func linuxCFlags(config map[string]string, arch, version string) []string {
+	return linuxCFlagsWithMarch(config, arch, version, "")
+}
+
+func linuxCFlagsWithMarch(config map[string]string, arch, version, x86_64March string) []string {
 	flags := []string{
 		"-std=gnu11",
 		"-fshort-wchar",
@@ -298,6 +304,10 @@ func linuxCFlags(config map[string]string, arch, version string) []string {
 		"-Wno-pointer-sign",
 		"-Wno-trigraphs",
 	}
+	msExt := strings.TrimSpace(unquote(config["CONFIG_CC_MS_EXTENSIONS"]))
+	if msExt != "" {
+		flags = append(flags, strings.Fields(msExt)...)
+	}
 	if enabled(config, "CONFIG_CC_IS_CLANG") {
 		flags = append(flags,
 			"-fno-addrsig",
@@ -307,6 +317,12 @@ func linuxCFlags(config map[string]string, arch, version string) []string {
 			"-Wno-gnu-variable-sized-type-not-at-end",
 			"-Wno-initializer-overrides",
 		)
+		if msExt != "" {
+			flags = append(flags, "-Wno-microsoft-anon-tag")
+		}
+		if enabled(config, "CONFIG_CC_HAS_COUNTED_BY_PTR") {
+			flags = append(flags, "-fexperimental-late-parse-attributes")
+		}
 		if enabled(config, "CONFIG_LTO_CLANG_THIN") {
 			flags = append(flags, "-fno-lto", "-flto=thin", "-fsplit-lto-unit", "-fvisibility=hidden")
 		} else if enabled(config, "CONFIG_LTO_CLANG_FULL") {
@@ -387,7 +403,7 @@ func linuxCFlags(config map[string]string, arch, version string) []string {
 	case "riscv":
 		flags = append(flags, riscvCFlags(config, version)...)
 	case "x86":
-		flags = append(flags, x86CFlags(config, version)...)
+		flags = append(flags, x86CFlags(config, version, x86_64March)...)
 	}
 	return flags
 }
@@ -448,7 +464,7 @@ func debugInfoFlags(config map[string]string) []string {
 	return flags
 }
 
-func x86CFlags(config map[string]string, version string) []string {
+func x86CFlags(config map[string]string, version, x86_64March string) []string {
 	flags := []string{
 		"-mno-sse",
 		"-mno-mmx",
@@ -473,7 +489,9 @@ func x86CFlags(config map[string]string, version string) []string {
 			"-mno-red-zone",
 			"-mcmodel=kernel",
 		)
-		if enabled(config, "CONFIG_X86_NATIVE_CPU") {
+		if x86_64March != "" {
+			flags = append(flags, "-march="+x86_64March)
+		} else if enabled(config, "CONFIG_X86_NATIVE_CPU") {
 			flags = append(flags, "-march=native")
 		} else {
 			flags = append(flags, "-march=x86-64", "-mtune=generic")

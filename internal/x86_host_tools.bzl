@@ -89,6 +89,7 @@ def linux_x86_host_tools(
 
     generated_headers = target_prefix + "_x86_generated_headers"
     objtool_inat_tables = target_prefix + "_x86_objtool_inat_tables"
+    objtool_cpu_feature_names = target_prefix + "_x86_objtool_cpu_feature_names"
     objtool_inputs = target_prefix + "_x86_objtool_inputs"
     objtool = target_prefix + "_x86_objtool"
     relocs_sources = target_prefix + "_x86_relocs_sources"
@@ -115,6 +116,9 @@ def linux_x86_host_tools(
         syscall_32_tbl = source_label(source_repo, "x86_syscall_32_tbl"),
         syscall_64_tbl = source_label(source_repo, "x86_syscall_64_tbl"),
         visibility = visibility,
+        x86_device_h = source_label(source_repo, "x86_device_h"),
+        x86_unwind_user_h = source_label(source_repo, "x86_unwind_user_h"),
+        asm_generic_kexec_handover_h = source_label(source_repo, "asm_generic_kexec_handover_h"),
         xen_interface_headers = source_labels(source_repo, [
             "include/xen/interface/xen-mca.h",
             "include/xen/interface/xen.h",
@@ -123,8 +127,10 @@ def linux_x86_host_tools(
     )
 
     genrule_inat_out = target_prefix + "_x86_objtool_inat/arch/x86/lib/inat-tables.c"
+    genrule_cpu_feature_names_out = target_prefix + "_x86_objtool_inat/arch/x86/lib/cpu-feature-names.c"
     opcode_map = source_label(source_repo, "arch/x86/lib/x86-opcode-map.txt")
     objtool_inat_h = source_label(source_repo, "tools/arch/x86/include/asm/inat.h")
+    cpufeatures_h = source_label(source_repo, "arch/x86/include/asm/cpufeatures.h")
     run_binary(
         name = objtool_inat_tables,
         srcs = [
@@ -144,16 +150,35 @@ def linux_x86_host_tools(
         visibility = visibility,
     )
 
+    run_binary(
+        name = objtool_cpu_feature_names,
+        srcs = [cpufeatures_h],
+        outs = [genrule_cpu_feature_names_out],
+        args = [
+            "-cpufeatures",
+            "$(location %s)" % cpufeatures_h,
+            "-cpu_feature_names_out",
+            "$(location %s)" % genrule_cpu_feature_names_out,
+        ],
+        tool = Label("//tools:capflags"),
+        visibility = visibility,
+    )
+
     cc_library(
         name = objtool_inputs,
         includes = [genrule_inat_out[:-len("/inat-tables.c")]],
-        textual_hdrs = [":" + objtool_inat_tables] + source_labels(source_repo, _X86_OBJTOOL_TEXTUAL_SRCS),
+        textual_hdrs = [
+            ":" + objtool_inat_tables,
+            ":" + objtool_cpu_feature_names,
+        ] + source_labels(source_repo, _X86_OBJTOOL_TEXTUAL_SRCS),
         visibility = visibility,
     )
 
     cc_binary(
         name = objtool,
-        srcs = source_labels(source_repo, _X86_OBJTOOL_SRCS),
+        srcs = source_labels(source_repo, _X86_OBJTOOL_SRCS) + [
+            source_label(source_repo, "x86_objtool_extra_srcs"),
+        ],
         copts = [
             "-D_GNU_SOURCE",
             "-Dbswap_16=__bswap_16",
@@ -401,6 +426,9 @@ def linux_x86_configured_host_tools(
         syscall_32_tbl = source_label(source_repo, "x86_syscall_32_tbl"),
         syscall_64_tbl = source_label(source_repo, "x86_syscall_64_tbl"),
         visibility = visibility,
+        x86_device_h = source_label(source_repo, "x86_device_h"),
+        x86_unwind_user_h = source_label(source_repo, "x86_unwind_user_h"),
+        asm_generic_kexec_handover_h = source_label(source_repo, "asm_generic_kexec_handover_h"),
         xen_interface_headers = source_labels(source_repo, [
             "include/xen/interface/xen-mca.h",
             "include/xen/interface/xen.h",

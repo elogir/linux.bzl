@@ -108,11 +108,15 @@ def linux_common_host_tools(
 
     cc_binary(
         name = sorttable_tool,
-        srcs = [source_label(source_repo, "scripts/sorttable.c")],
+        srcs = [
+            source_label(source_repo, "scripts/sorttable.c"),
+            source_label(source_repo, "scripts_sorttable_extra_srcs"),
+        ],
         visibility = visibility,
         deps = [
             Label("@elfutils//:elf"),
             source_label(source_repo, "scripts_headers_cc"),
+            source_label(source_repo, "scripts_sorttable_headers_cc"),
             source_label(source_repo, "tools_headers_cc"),
         ],
     )

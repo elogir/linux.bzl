@@ -604,7 +604,7 @@ func safeProbeOperand(option, operand string) bool {
 		return regexp.MustCompile(`^[A-Za-z0-9_-]+=[A-Za-z0-9_-]+$`).MatchString(operand)
 	case "-mllvm":
 		switch operand {
-		case "-asan-kernel-mem-intrinsic-prefix=1", "-msan-disable-checks=1", "-tsan-compound-read-before-write=1", "-tsan-distinguish-volatile=1":
+		case "-asan-kernel-mem-intrinsic-prefix=1", "-max-store-memset=4294967294", "-msan-disable-checks=1", "-tsan-compound-read-before-write=1", "-tsan-distinguish-volatile=1":
 			return true
 		}
 	}

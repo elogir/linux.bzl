@@ -375,6 +375,35 @@ def _source_include_dirs(source_root, srcarch, generated_headers):
         generated.other
     )
 
+def _rewrite_relative_include_flags(flags, source_root):
+    if not source_root:
+        return flags
+    out = []
+    skip_next = False
+    for index in range(len(flags)):
+        if skip_next:
+            skip_next = False
+            continue
+        flag = flags[index]
+        if flag in ["-I", "-iquote", "-isystem"] and index + 1 < len(flags):
+            target = flags[index + 1]
+            if (
+                target and
+                not target.startswith("/") and
+                not target.startswith("-") and
+                target != source_root and
+                not target.startswith(source_root + "/") and
+                not target.startswith("external/") and
+                not target.startswith("bazel-out/")
+            ):
+                out.extend([flag, source_root + "/" + target])
+            else:
+                out.extend([flag, target])
+            skip_next = True
+            continue
+        out.append(flag)
+    return out
+
 def _compile_arguments(ctx, base_flags, spec, source, output, config, generated_headers, source_root, depfile = None):
     replacements = dict(config.config_flags)
     replacements.update({
@@ -417,13 +446,13 @@ def _compile_arguments(ctx, base_flags, spec, source, output, config, generated_
         "-I" + include_dir
         for include_dir in _source_include_dirs(source_root, ctx.attr.srcarch, generated_headers)
     ])
-    object_args.extend([
+    object_args.extend(_rewrite_relative_include_flags([
         _rewrite_source_root_flag(
             _expand_make_refs(flag, replacements, spec.object),
             source_root,
         )
         for flag in ctx.attr.flags
-    ])
+    ], source_root))
 
     source_root_file = ctx.attr.source_input_index[LinuxSourceInputIndexInfo].source_tree_info.root
     anchors = {

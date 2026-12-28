@@ -163,6 +163,8 @@ func (s *linuxProbeShell) commandSucceeds(ctx context.Context, command string) (
 		return true, nil
 	case command == `python3 -c "import lxml"`:
 		return false, nil
+	case command == "openssl list -key-managers | grep -q ML-DSA-87":
+		return false, nil
 	}
 	if supported, recognized, err := s.knownPowerPCCompilerScriptProbe(ctx, command); recognized || err != nil {
 		return supported, err
@@ -292,6 +294,11 @@ func isLinuxProbeToolVersionCommand(command, tool string) bool {
 
 func isKnownBindgenVersionCommand(command string) bool {
 	fields := strings.Fields(command)
+	if len(fields) == 3 {
+		return linuxProbeToolName(fields[0]) == "bindgen" &&
+			fields[1] == "--version" &&
+			fields[2] == "2>/dev/null"
+	}
 	return len(fields) == 4 &&
 		linuxProbeToolName(fields[0]) == "bindgen" &&
 		fields[1] == "--version" &&
@@ -735,8 +742,12 @@ func isClangPrintPluginCommand(command string) bool {
 var linuxLLVMKconfigCCOptionsCommon = map[string]bool{
 	normalizeLinuxProbeCandidate([]string{"-Wimplicit-fallthrough=5"}):                                                                                 false,
 	normalizeLinuxProbeCandidate([]string{"-Wunreachable-code-fallthrough"}):                                                                           true,
+	normalizeLinuxProbeCandidate([]string{"-falloc-token-max=123"}):                                                                                    true,
+	normalizeLinuxProbeCandidate([]string{"-fbasic-block-sections=list=/dev/null"}):                                                                    true,
 	normalizeLinuxProbeCandidate([]string{"-ffunction-sections", "-fdata-sections"}):                                                                   true,
+	normalizeLinuxProbeCandidate([]string{"-finline-stringops=memset"}):                                                                                false,
 	normalizeLinuxProbeCandidate([]string{"-fmin-function-alignment=8"}):                                                                               false,
+	normalizeLinuxProbeCandidate([]string{"-fms-anonymous-structs"}):                                                                                   false,
 	normalizeLinuxProbeCandidate([]string{"-frandomize-layout-seed-file=/dev/null"}):                                                                   true,
 	normalizeLinuxProbeCandidate([]string{"-fsanitize-coverage-stack-depth-callback-min=1"}):                                                           true,
 	normalizeLinuxProbeCandidate([]string{"-fsanitize-coverage=trace-cmp"}):                                                                            true,
@@ -775,6 +786,7 @@ var linuxLLVMKconfigCCOptionsCommon = map[string]bool{
 	normalizeLinuxProbeCandidate([]string{"-gz=zlib"}):                                                                                                 true,
 	normalizeLinuxProbeCandidate([]string{"-gz=zstd"}):                                                                                                 true,
 	normalizeLinuxProbeCandidate([]string{"-m64", "-D__SIZEOF_INT128__=0"}):                                                                            false,
+	normalizeLinuxProbeCandidate([]string{"-mllvm", "-max-store-memset=4294967294"}):                                                                   true,
 	normalizeLinuxProbeCandidate([]string{"-mrecord-mcount"}):                                                                                          false,
 	normalizeLinuxProbeCandidate([]string{"-fno-stack-protector"}):                                                                                     true,
 	normalizeLinuxProbeCandidate([]string{"-D__SIZEOF_INT128__=0"}):                                                                                    false,
@@ -784,6 +796,7 @@ var linuxLLVMKconfigCCOptionsCommon = map[string]bool{
 var linuxLLVMKconfigCCOptionsX86 = map[string]bool{
 	normalizeLinuxProbeCandidate([]string{"-fcf-protection=branch", "-mindirect-branch-register"}):         false,
 	normalizeLinuxProbeCandidate([]string{"-fpatchable-function-entry=16"}):                                true,
+	normalizeLinuxProbeCandidate([]string{"-fpatchable-function-entry=16,16"}):                             true,
 	normalizeLinuxProbeCandidate([]string{"-fsanitize=kcfi", "-fsanitize-kcfi-arity"}):                     true,
 	normalizeLinuxProbeCandidate([]string{"-fsanitize=kernel-memory"}):                                     true,
 	normalizeLinuxProbeCandidate([]string{"-fsanitize=kernel-memory", "-fsanitize-memory-param-retval"}):   true,

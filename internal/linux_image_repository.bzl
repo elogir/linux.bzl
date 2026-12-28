@@ -383,6 +383,11 @@ def _linux_image_impl(rctx):
         _validate_fragment_arch(arch, overlay, "overlay %s" % name)
         merged = dict(base_input)
         merged.update(overlay)
+        for idx_str in rctx.attr.overlay_extra_config_indices.get(name, []):
+            extra_label = rctx.attr.overlay_extra_configs[int(idx_str)]
+            extra = _read_config(rctx, extra_label, "overlay %s extra config" % name)
+            _validate_fragment_arch(arch, extra, "overlay %s extra config" % name)
+            merged.update(extra)
         validate_config_features(merged, "overlay %s" % name)
         resolved = _resolve_config(
             rctx = rctx,
@@ -554,6 +559,13 @@ linux_image = repository_rule(
             default = "default",
             values = ["allnoconfig", "default"],
             doc = "Kconfig baseline used while resolving config and overlays.",
+        ),
+        "overlay_extra_config_indices": attr.string_list_dict(
+            doc = "Optional per-overlay indices into overlay_extra_configs.",
+        ),
+        "overlay_extra_configs": attr.label_list(
+            allow_files = True,
+            doc = "Additional Kconfig fragments layered after each overlay's primary config.",
         ),
         "overlays": attr.string_keyed_label_dict(
             allow_files = True,
@@ -744,6 +756,7 @@ def _validate_image_compression(config, arch, description):
         for symbol in [
             "CONFIG_KERNEL_GZIP",
             "CONFIG_KERNEL_LZ4",
+            "CONFIG_KERNEL_ZSTD",
         ]
         if config.get(symbol, "n") == "y"
     ]
@@ -751,7 +764,7 @@ def _validate_image_compression(config, arch, description):
         fail(
             (
                 "%s must select exactly one supported x86 kernel compression mode: " +
-                "CONFIG_KERNEL_GZIP=y or CONFIG_KERNEL_LZ4=y; got %s"
+                "CONFIG_KERNEL_GZIP=y, CONFIG_KERNEL_LZ4=y, or CONFIG_KERNEL_ZSTD=y; got %s"
             ) %
             (description, selected),
         )

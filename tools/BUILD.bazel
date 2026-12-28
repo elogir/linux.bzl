@@ -1,6 +1,11 @@
 package(default_visibility = ["//visibility:public"])
 
 alias(
+    name = "capflags",
+    actual = "//internal/cmd/capflags",
+)
+
+alias(
     name = "insnattr",
     actual = "//internal/cmd/insnattr",
 )

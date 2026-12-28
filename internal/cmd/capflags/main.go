@@ -11,6 +11,7 @@ import (
 )
 
 var defineRE = regexp.MustCompile(`^\s*#\s*define\s+([A-Za-z0-9_]+)\b(.*)$`)
+var featureValueExprRE = regexp.MustCompile(`\(([0-9*+ ]+)\)`)
 
 type flagEntry struct {
 	name  string
@@ -21,7 +22,20 @@ func main() {
 	cpufeatures := flag.String("cpufeatures", "", "arch/x86/include/asm/cpufeatures.h input")
 	vmxfeatures := flag.String("vmxfeatures", "", "arch/x86/include/asm/vmxfeatures.h input")
 	out := flag.String("out", "", "Generated capflags.c output")
+	cpuFeatureNamesOut := flag.String("cpu_feature_names_out", "", "Generated objtool cpu-feature-names.c output")
 	flag.Parse()
+
+	if *cpuFeatureNamesOut != "" {
+		if *cpufeatures == "" {
+			fmt.Fprintln(os.Stderr, "-cpufeatures is required with -cpu_feature_names_out")
+			os.Exit(2)
+		}
+		if err := runCPUFeatureNames(*cpufeatures, *cpuFeatureNamesOut); err != nil {
+			fmt.Fprintf(os.Stderr, "capflags: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
 
 	if *cpufeatures == "" || *vmxfeatures == "" || *out == "" {
 		fmt.Fprintln(os.Stderr, "-cpufeatures, -vmxfeatures, and -out are required")
@@ -31,6 +45,47 @@ func main() {
 		fmt.Fprintf(os.Stderr, "capflags: %v\n", err)
 		os.Exit(1)
 	}
+}
+
+func runCPUFeatureNames(cpufeaturesPath, outPath string) error {
+	file, err := os.Open(cpufeaturesPath)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+
+	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
+		return err
+	}
+	var out strings.Builder
+	out.WriteString("/* cpu feature name array generated from cpufeatures.h */\n")
+	out.WriteString("/* Do not change this code. */\n\n")
+	out.WriteString("static const char *cpu_feature_names[(NCAPINTS+NBUGINTS)*32] = {\n")
+
+	scanner := bufio.NewScanner(file)
+	for scanner.Scan() {
+		line := scanner.Text()
+		if strings.HasPrefix(line, "#define X86_FEATURE_") {
+			fields := strings.Fields(line)
+			if len(fields) >= 2 {
+				if match := featureValueExprRE.FindStringSubmatch(line); match != nil {
+					fmt.Fprintf(&out, "\t[%s] = \"%s\",\n", match[1], fields[1])
+				}
+			}
+		} else if strings.HasPrefix(line, "#define X86_BUG_") {
+			fields := strings.Fields(line)
+			if len(fields) >= 2 {
+				if match := featureValueExprRE.FindStringSubmatch(line); match != nil {
+					fmt.Fprintf(&out, "\t[NCAPINTS*32+(%s)] = \"%s\",\n", match[1], fields[1])
+				}
+			}
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return err
+	}
+	out.WriteString("};\n")
+	return os.WriteFile(outPath, []byte(out.String()), 0o644)
 }
 
 func run(cpufeaturesPath, vmxfeaturesPath, outPath string) error {

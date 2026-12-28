@@ -244,6 +244,13 @@ def _devicetable_offsets(ctx, helpers, kernel, target, source_files):
 
     compile_args = ctx.actions.args()
     _add_target_c_flags(compile_args, _target_c_flags(ctx, helpers, kernel, target))
+    # devicetable-offsets.c is compiled to assembly and parsed by offsetsheader;
+    # disable LTO so Clang emits real assembly rather than LLVM bitcode.
+    compile_args.add_all([
+        "-fno-lto",
+        "-fno-split-lto-unit",
+        "-Wno-unused-command-line-argument",
+    ])
     compile_args.add("-S")
     compile_args.add(src)
     compile_args.add("-o")

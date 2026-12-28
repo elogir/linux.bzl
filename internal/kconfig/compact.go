@@ -1591,11 +1591,18 @@ func (memo compactVariantMemo) variantForStack(
 	forceAllGeneratedHeaders := false
 	if source != "" {
 		flags := normalizeSourceRootFlags(filterResolvedKbuildFlags(object.flags, source), opts.SourceRoot)
+		intrinsicRoots := compactIntrinsicIncludeRoots(source)
+		if len(specialSources.includeRoots) != 0 {
+			intrinsicRoots = appendUniqueStrings(
+				append([]string(nil), intrinsicRoots...),
+				specialSources.includeRoots...,
+			)
+		}
 		actionIncludeSearch, err := compactSourceActionIncludeSearch(
 			scanner,
 			source,
 			flags,
-			compactIntrinsicIncludeRoots(source),
+			intrinsicRoots,
 		)
 		if err != nil {
 			return CompactObjectVariant{}, fmt.Errorf(
@@ -2053,6 +2060,12 @@ func compactObjectActionFootprintForObject(object string, flags []string) compac
 	case "lib/oid_registry.o":
 		footprint.sourceInputs = []string{"include/linux/oid_registry.h"}
 		footprint.providedIncludes = []string{"oid_registry_data.c"}
+	case "lib/raid6/tables.o":
+		footprint.providedIncludes = []string{"stdio.h", "string.h", "inttypes.h", "stdlib.h", "time.h"}
+		footprint.closureInputs = []string{"include/linux/export.h", "include/linux/raid/pq.h"}
+	case "lib/raid/raid6/tables.o":
+		footprint.providedIncludes = []string{"stdio.h", "string.h", "inttypes.h", "stdlib.h", "time.h"}
+		footprint.closureInputs = []string{"include/linux/export.h", "lib/raid/raid6/algos.h"}
 	case "arch/x86/lib/inat.o":
 		footprint.sourceInputs = []string{
 			"arch/x86/lib/x86-opcode-map.txt",
@@ -2164,6 +2177,7 @@ func compactObjectActionFootprintForObject(object string, flags []string) compac
 
 func isMultiSourceImageObject(object string) bool {
 	return strings.HasPrefix(object, "arch/x86/entry/vdso/vdso-image-") ||
+		object == "arch/x86/entry/vdso/vdso64/vdso64-image.o" ||
 		object == "arch/x86/realmode/rmpiggy.o" ||
 		object == "arch/x86/purgatory/kexec-purgatory.o" ||
 		object == "arch/riscv/purgatory/kexec-purgatory.o" ||
@@ -2204,6 +2218,29 @@ func compactSpecialSourcesForObject(object string) compactSpecialSourceInputs {
 			primary:      "arch/x86/entry/vdso/vdso-note.S",
 			includeRoots: []string{"arch/x86/entry/vdso"},
 			inputs:       inputs,
+		}
+	case "arch/x86/entry/vdso/vdso64/vdso64-image.o":
+		inputs := compiled(
+			"arch/x86/entry/vdso/vdso64/note.S",
+			"arch/x86/entry/vdso/vdso64/vclock_gettime.c",
+			"arch/x86/entry/vdso/vdso64/vgetcpu.c",
+			"arch/x86/entry/vdso/vdso64/vgetrandom.c",
+			"arch/x86/entry/vdso/vdso64/vgetrandom-chacha.S",
+			"arch/x86/entry/vdso/vdso64/vfutex.c",
+			"arch/x86/entry/vdso/vdso64/vsgx.S",
+			"arch/x86/entry/vdso/vdso64/vdso64.lds.S",
+		)
+		inputs = append(inputs, compactSpecialSourceInput{
+			path: "arch/x86/include/asm/vdso.h",
+		})
+		return compactSpecialSourceInputs{
+			primary: "arch/x86/entry/vdso/vdso64/note.S",
+			includeRoots: []string{
+				"arch/x86/entry/vdso",
+				"arch/x86/entry/vdso/vdso64",
+				".",
+			},
+			inputs: inputs,
 		}
 	case "arch/x86/realmode/rmpiggy.o":
 		return compactSpecialSourceInputs{
@@ -2684,7 +2721,7 @@ func compactEffectiveSourceLanguage(source string) string {
 	switch filepath.Ext(source) {
 	case ".S", ".s", ".dts", ".dtso", ".pl":
 		return "asm"
-	case ".c", ".asn1", ".c_shipped", ".sh", ".uni":
+	case ".c", ".asn1", ".c_shipped", ".sh", ".uc", ".uni":
 		return "c"
 	default:
 		return ""
@@ -2725,7 +2762,7 @@ func kbuildFlagLanguageMatchesSource(language string, source string) bool {
 	switch filepath.Ext(source) {
 	case ".c":
 		return language == "c"
-	case ".asn1", ".c_shipped", ".sh", ".uni":
+	case ".asn1", ".c_shipped", ".sh", ".uc", ".uni":
 		// These source paths are explicit generator mappings whose outputs
 		// are compiled as C.
 		return language == "c"
@@ -2805,6 +2842,9 @@ func sourceCandidatesForObject(object string) []string {
 	if base, ok := strings.CutSuffix(stem, ".dtbo"); ok {
 		out = append(out, base+".dtso")
 	}
+	if ucSrc, _, ok := raid6UnrollSource(object); ok {
+		out = append(out, ucSrc)
+	}
 	switch object {
 	case "arch/riscv/kernel/pi/ctype.pi.o":
 		out = append(out, "lib/ctype.c")
@@ -2812,6 +2852,8 @@ func sourceCandidatesForObject(object string) []string {
 		out = append(out, "lib/string.c")
 	case "arch/x86/entry/vdso/vdso-image-64.o":
 		out = append(out, "arch/x86/entry/vdso/vdso2c.c")
+	case "arch/x86/entry/vdso/vdso64/vdso64-image.o":
+		out = append(out, "arch/x86/tools/vdso2c.c")
 	case "arch/x86/kernel/cpu/capflags.o":
 		// linux_object still carries this nominal src as a direct action input;
 		// the exact producer headers are added by compactObjectActionFootprint.
@@ -2830,6 +2872,10 @@ func sourceCandidatesForObject(object string) []string {
 		out = append(out, "lib/crypto/arm/poly1305-armv4.pl")
 	case "lib/crypto/arm/sha256-core.o":
 		out = append(out, "lib/crypto/arm/sha256-armv4.pl")
+	case "lib/raid6/tables.o":
+		out = append(out, "lib/raid6/mktables.c")
+	case "lib/raid/raid6/tables.o":
+		out = append(out, "lib/raid/raid6/mktables.c")
 	case "lib/crypto/arm/sha512-core.o":
 		out = append(out, "lib/crypto/arm/sha512-armv4.pl")
 	case "lib/crypto/riscv/poly1305-core.o":
@@ -2930,6 +2976,7 @@ var compactGroupedSpecialObjects = map[string]bool{
 	"arch/powerpc/kernel/vdso64_wrapper.o":        true,
 	"arch/powerpc/kernel/vdso32_wrapper.o":        true,
 	"arch/x86/entry/vdso/vdso-image-64.o":         true,
+	"arch/x86/entry/vdso/vdso64/vdso64-image.o":   true,
 	"arch/x86/kernel/cpu/capflags.o":              true,
 	"arch/x86/lib/inat.o":                         true,
 	"arch/x86/purgatory/kexec-purgatory.o":        true,
@@ -2954,7 +3001,46 @@ var compactGroupedSpecialObjects = map[string]bool{
 	"lib/crypto/riscv/poly1305-core.o":            true,
 	"lib/crypto/x86/poly1305-x86_64-cryptogams.o": true,
 	"lib/oid_registry.o":                          true,
+	"lib/raid6/tables.o":                          true,
+	"lib/raid/raid6/tables.o":                     true,
 	"usr/initramfs_data.o":                        true,
+}
+
+func raid6UnrollSource(object string) (string, int, bool) {
+	var prefix, rel string
+	switch {
+	case strings.HasPrefix(object, "lib/raid6/"):
+		prefix = "lib/raid6/"
+		rel = strings.TrimPrefix(object, prefix)
+	case strings.HasPrefix(object, "lib/raid/raid6/"):
+		prefix = "lib/raid/raid6/"
+		rel = strings.TrimPrefix(object, prefix)
+	default:
+		return "", 0, false
+	}
+	stem, ok := strings.CutSuffix(rel, ".o")
+	if !ok {
+		return "", 0, false
+	}
+	for _, base := range []string{
+		"int",
+		"neon",
+		"arm/neon",
+		"altivec",
+		"powerpc/altivec",
+		"vpermxor",
+		"powerpc/vpermxor",
+		"s390vx",
+		"s390/s390vx",
+	} {
+		if suffix, matched := strings.CutPrefix(stem, base); matched && len(suffix) > 0 {
+			n, err := strconv.Atoi(suffix)
+			if err == nil && n > 0 {
+				return prefix + base + ".uc", n, true
+			}
+		}
+	}
+	return "", 0, false
 }
 
 type compactActionGroupEmission struct {
@@ -2990,7 +3076,7 @@ func (m *CompactMetadata) groupedCompileFallbackReason(variant CompactObjectVari
 		strings.HasSuffix(variant.Object, ".stub.o") {
 		return "requires generated-source or post-compile processing"
 	}
-	if strings.HasSuffix(variant.Source, ".c_shipped") {
+	if strings.HasSuffix(variant.Source, ".c_shipped") || strings.HasSuffix(variant.Source, ".uc") {
 		return "requires source materialization"
 	}
 	language := compactSourceLanguage(variant.Source)

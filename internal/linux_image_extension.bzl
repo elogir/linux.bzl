@@ -190,14 +190,26 @@ def _linux_images_impl(module_ctx):
     images, overlays = _root_tags(module_ctx)
     probe_tools = _llvm_probe_tools(module_ctx)
     overlays_by_image = {}
+    extra_configs_by_image = {}
     for (image, name), tag in overlays.items():
         if image not in images:
             fail("Linux overlay %r references undeclared image %r" % (name, image))
         overlays_by_image.setdefault(image, {})[name] = tag.config
+        if tag.extra_configs:
+            extra_configs_by_image.setdefault(image, {})[name] = tag.extra_configs
 
     for name in sorted(images):
         image = images[name]
         image_overlays = overlays_by_image.get(name, {})
+        image_extra_map = extra_configs_by_image.get(name, {})
+        flat_extra_configs = []
+        extra_indices = {}
+        for ov_name in sorted(image_extra_map.keys()):
+            indices = []
+            for extra_cfg in image_extra_map[ov_name]:
+                indices.append(str(len(flat_extra_configs)))
+                flat_extra_configs.append(extra_cfg)
+            extra_indices[ov_name] = indices
         graph_repos = {}
         for profile in linux_architecture_profiles():
             graph_repo = name + "__linux_graph__" + profile.name
@@ -206,6 +218,8 @@ def _linux_images_impl(module_ctx):
                 name = graph_repo,
                 config = image.config,
                 config_mode = image.config_mode,
+                overlay_extra_config_indices = extra_indices,
+                overlay_extra_configs = flat_extra_configs,
                 overlays = image_overlays,
                 platform = image.platform,
                 probe_cc = probe_tools.cc,
@@ -232,6 +246,7 @@ _image = tag_class(attrs = {
 
 _overlay = tag_class(attrs = {
     "config": attr.label(mandatory = True),
+    "extra_configs": attr.label_list(),
     "image": attr.string(mandatory = True),
     "name": attr.string(mandatory = True),
 })
